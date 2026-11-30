@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tomkqwe/metrics/internal/agentip"
 	"github.com/tomkqwe/metrics/internal/grpcserver"
 	models "github.com/tomkqwe/metrics/internal/model"
 	pb "github.com/tomkqwe/metrics/internal/proto"
@@ -17,7 +18,6 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/grpc/test/bufconn"
 )
 
 func TestGRPCBatchDelivery(t *testing.T) {
@@ -30,18 +30,20 @@ func TestGRPCBatchDelivery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		server := grpcserver.New(srv, subnet)
-		listener := bufconn.Listen(1 << 20)
+		server := grpcserver.New(srv, agentip.Policy{Subnet: subnet})
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
 		go func() { _ = server.Serve(listener) }()
 		t.Cleanup(server.Stop)
-		conn, err := grpc.NewClient("passthrough:///metrics", grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
+		conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = conn.Close() })
 		client := pb.NewMetricsClient(conn)
-		s := GRPCSender{client: client, server: &url.URL{Host: "127.0.0.1:9090"}}
+		s := GRPCSender{client: client, server: &url.URL{Host: listener.Addr().String()}}
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		t.Cleanup(cancel)
 		value, delta := 3.5, int64(4)
@@ -54,7 +56,7 @@ func TestGRPCBatchDelivery(t *testing.T) {
 			t.Fatal(err)
 		}
 		req := &pb.UpdateMetricsRequest{Metrics: []*pb.Metric{{Id: "polls", Type: pb.Metric_COUNTER, Delta: 1}}}
-		for _, ips := range [][]string{nil, {"invalid"}, {"192.0.2.1"}, {"127.0.0.1", "127.0.0.2"}} {
+		for _, ips := range [][]string{nil, {"invalid"}, {"127.0.0.2"}, {"192.0.2.1"}, {"127.0.0.1", "127.0.0.2"}} {
 			md := metadata.MD{}
 			md.Set("x-real-ip", ips...)
 			_, err := client.UpdateMetrics(metadata.NewOutgoingContext(ctx, md), req)
@@ -71,7 +73,7 @@ func TestGRPCBatchDelivery(t *testing.T) {
 		if status.Code(err) != codes.InvalidArgument {
 			t.Fatalf("invalid batch: %v", err)
 		}
-		wantCount := "12"
+		wantCount := "13"
 		if restricted {
 			wantCount = "8"
 		}

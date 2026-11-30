@@ -18,8 +18,7 @@ import (
 
 	"github.com/caarlos0/env"
 	"github.com/go-chi/chi/v5"
-	"go.uber.org/zap"
-
+	"github.com/tomkqwe/metrics/internal/agentip"
 	"github.com/tomkqwe/metrics/internal/audit"
 	"github.com/tomkqwe/metrics/internal/buildinfo"
 	configfile "github.com/tomkqwe/metrics/internal/config"
@@ -33,6 +32,7 @@ import (
 	"github.com/tomkqwe/metrics/internal/repository/memstorage"
 	"github.com/tomkqwe/metrics/internal/repository/postgres"
 	"github.com/tomkqwe/metrics/internal/service"
+	"go.uber.org/zap"
 	"google.golang.org/grpc"
 )
 
@@ -51,6 +51,7 @@ const (
 
 type config struct {
 	GRPCAddress     string
+	TrustedProxy    string
 	TrustedSubnet   string
 	AuditFile       string        `env:"AUDIT_FILE"`
 	AuditURL        string        `env:"AUDIT_URL"`
@@ -92,13 +93,19 @@ func main() {
 }
 
 func run(ctx context.Context, cfg config, logger *zap.Logger) (runErr error) {
-	var subnet *net.IPNet
+	var policy agentip.Policy
 	if cfg.TrustedSubnet != "" {
 		_, parsed, err := net.ParseCIDR(cfg.TrustedSubnet)
 		if err != nil {
 			return fmt.Errorf("invalid trusted_subnet: %w", err)
 		}
-		subnet = parsed
+		policy.Subnet = parsed
+	}
+	if cfg.TrustedProxy != "" {
+		policy.TrustedProxy = net.ParseIP(cfg.TrustedProxy)
+		if policy.TrustedProxy == nil {
+			return fmt.Errorf("invalid trusted_proxy IP %q", cfg.TrustedProxy)
+		}
 	}
 	privateKey, err := encryption.LoadPrivateKey(cfg.CryptoKey)
 	if err != nil {
@@ -162,7 +169,7 @@ func run(ctx context.Context, cfg config, logger *zap.Logger) (runErr error) {
 		}
 		observers = append(observers, observer)
 	}
-	handler, err := newServerHandlerWithCrypto(logger, metricService, db, cfg.Key, privateKey, subnet, observers...)
+	handler, err := newServerHandlerWithCrypto(logger, metricService, db, cfg.Key, privateKey, policy, observers...)
 	if err != nil {
 		return fmt.Errorf("create server handler: %w", err)
 	}
@@ -175,7 +182,7 @@ func run(ctx context.Context, cfg config, logger *zap.Logger) (runErr error) {
 	if err != nil {
 		return fmt.Errorf("listen for gRPC: %w", err)
 	}
-	rpcServer := grpcserver.New(metricService, subnet)
+	rpcServer := grpcserver.New(metricService, policy)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	result := make(chan error, 1)
@@ -185,12 +192,28 @@ func run(ctx context.Context, cfg config, logger *zap.Logger) (runErr error) {
 		result <- err
 	}()
 	httpErr := serveUntilCancelled(ctx, server)
-	rpcServer.GracefulStop()
+	stopGRPC(rpcServer, 5*time.Second)
 	rpcErr := <-result
 	if errors.Is(rpcErr, grpc.ErrServerStopped) {
 		rpcErr = nil
 	}
 	return errors.Join(httpErr, rpcErr)
+}
+
+// stopGRPC gives active calls a grace period before cancelling their transports.
+func stopGRPC(server *grpc.Server, grace time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		server.GracefulStop()
+		close(done)
+	}()
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		server.Stop()
+	}
 }
 
 // serveUntilCancelled stops accepting requests and drains active handlers on
@@ -246,6 +269,7 @@ func parseConfig(args []string) (config, error) {
 	flags.BoolVar(&cfg.Restore, "r", cfg.Restore, "restore metrics from storage file")
 	flags.StringVar(&cfg.DatabaseDSN, "d", cfg.DatabaseDSN, "PostgreSQL database DSN")
 	flags.StringVar(&cfg.CryptoKey, "crypto-key", "", "RSA private key PEM file path")
+	flags.StringVar(&cfg.TrustedProxy, "trusted-proxy", "", "IP of the reverse proxy that overwrites X-Real-IP")
 	flags.StringVar(&cfg.TrustedSubnet, "t", "", "trusted agent subnet in CIDR notation")
 	flags.StringVar(&cfg.Key, "k", cfg.Key, "SHA256 hash key")
 
@@ -264,9 +288,23 @@ func parseConfig(args []string) (config, error) {
 		CryptoKey     *string              `json:"crypto_key"`
 		Key           *string              `json:"key"`
 		AuditFile     *string              `json:"audit_file"`
+		TrustedProxy  *string              `json:"trusted_proxy"`
 		TrustedSubnet *string              `json:"trusted_subnet"`
 		AuditURL      *string              `json:"audit_url"`
-	}{&cfg.GRPCAddress, &cfg.ServerAddress, &cfg.Restore, (*configfile.Duration)(&cfg.StoreInterval), &cfg.FileStoragePath, &cfg.DatabaseDSN, &cfg.CryptoKey, &cfg.Key, &cfg.AuditFile, &cfg.TrustedSubnet, &cfg.AuditURL}); err != nil {
+	}{
+		GRPCAddress:   &cfg.GRPCAddress,
+		Address:       &cfg.ServerAddress,
+		Restore:       &cfg.Restore,
+		StoreInterval: (*configfile.Duration)(&cfg.StoreInterval),
+		StoreFile:     &cfg.FileStoragePath,
+		DatabaseDSN:   &cfg.DatabaseDSN,
+		CryptoKey:     &cfg.CryptoKey,
+		Key:           &cfg.Key,
+		AuditFile:     &cfg.AuditFile,
+		TrustedSubnet: &cfg.TrustedSubnet,
+		TrustedProxy:  &cfg.TrustedProxy,
+		AuditURL:      &cfg.AuditURL,
+	}); err != nil {
 		return config{}, err
 	}
 	if err := flags.Parse(args); err != nil {
@@ -285,6 +323,10 @@ func parseConfig(args []string) (config, error) {
 	if value, ok := os.LookupEnv("GRPC_ADDRESS"); ok {
 		cfg.GRPCAddress = value
 	}
+	if value, ok := os.LookupEnv("TRUSTED_PROXY"); ok {
+		cfg.TrustedProxy = value
+	}
+
 	// An explicitly empty environment value disables a subnet set by file or flag.
 	if value, ok := os.LookupEnv("TRUSTED_SUBNET"); ok {
 		cfg.TrustedSubnet = value
@@ -332,15 +374,15 @@ func parseDurationSeconds(value string) (time.Duration, error) {
 }
 
 func newServerHandler(logger *zap.Logger, srv service.Service, databasePinger handler.DatabasePinger, key string, observers ...audit.Observer) (*serverHandler, error) {
-	return newServerHandlerWithCrypto(logger, srv, databasePinger, key, nil, nil, observers...)
+	return newServerHandlerWithCrypto(logger, srv, databasePinger, key, nil, agentip.Policy{}, observers...)
 }
 
-func newServerHandlerWithCrypto(logger *zap.Logger, srv service.Service, databasePinger handler.DatabasePinger, key string, privateKey *rsa.PrivateKey, subnet *net.IPNet, observers ...audit.Observer) (*serverHandler, error) {
+func newServerHandlerWithCrypto(logger *zap.Logger, srv service.Service, databasePinger handler.DatabasePinger, key string, privateKey *rsa.PrivateKey, policy agentip.Policy, observers ...audit.Observer) (*serverHandler, error) {
 	router := chi.NewRouter()
 	router.Use(middleware.WithLogging(logger))
 	payload := chi.Middlewares{middleware.WithHashSHA256(key), middleware.WithDecryption(privateKey), middleware.WithGzip}
 	reads := router.With(payload...)
-	writes := router.With(middleware.WithTrustedSubnet(subnet)).With(payload...)
+	writes := router.With(middleware.WithTrustedSubnet(policy)).With(payload...)
 
 	metricsHandler, err := handler.NewMetricsHandler(srv, logger, observers...)
 	if err != nil {

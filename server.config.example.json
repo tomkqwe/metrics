@@ -8,6 +8,7 @@
   "crypto_key": "",
   "key": "",
   "trusted_subnet": "",
+  "trusted_proxy": "",
   "audit_file": "",
   "audit_url": ""
 }

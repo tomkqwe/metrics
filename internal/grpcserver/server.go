@@ -4,14 +4,15 @@ package grpcserver
 import (
 	"context"
 	"errors"
-	"net"
 
+	"github.com/tomkqwe/metrics/internal/agentip"
 	models "github.com/tomkqwe/metrics/internal/model"
 	pb "github.com/tomkqwe/metrics/internal/proto"
 	"github.com/tomkqwe/metrics/internal/service"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -21,18 +22,19 @@ type metricsServer struct {
 }
 
 // New registers the metrics service and its trusted-subnet interceptor.
-func New(srv service.Service, subnet *net.IPNet) *grpc.Server {
-	server := grpc.NewServer(grpc.UnaryInterceptor(trustedSubnet(subnet)))
+func New(srv service.Service, policy agentip.Policy) *grpc.Server {
+	server := grpc.NewServer(grpc.UnaryInterceptor(trustedSubnet(policy)))
 	pb.RegisterMetricsServer(server, &metricsServer{service: srv})
 	return server
 }
 
-func trustedSubnet(subnet *net.IPNet) grpc.UnaryServerInterceptor {
+func trustedSubnet(policy agentip.Policy) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
-		if subnet != nil {
+		if policy.Subnet != nil {
 			values := metadata.ValueFromIncomingContext(ctx, "x-real-ip")
-			if len(values) != 1 || !subnet.Contains(net.ParseIP(values[0])) {
-				return nil, status.Error(codes.PermissionDenied, "agent IP outside trusted subnet or missing")
+			p, ok := peer.FromContext(ctx)
+			if !ok || p.Addr == nil || !policy.Allows(p.Addr.String(), values) {
+				return nil, status.Error(codes.PermissionDenied, "agent IP rejected")
 			}
 		}
 		return next(ctx, req)

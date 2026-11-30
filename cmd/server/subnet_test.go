@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/tomkqwe/metrics/internal/agentip"
 	"github.com/tomkqwe/metrics/internal/repository/memstorage"
 	"github.com/tomkqwe/metrics/internal/service"
 	"go.uber.org/zap"
@@ -21,7 +22,7 @@ func TestTrustedSubnetRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := newServerHandlerWithCrypto(zap.NewNop(), svc, nil, "", nil, subnet)
+	h, err := newServerHandlerWithCrypto(zap.NewNop(), svc, nil, "", nil, agentip.Policy{Subnet: subnet})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,6 +36,7 @@ func TestTrustedSubnetRoutes(t *testing.T) {
 		}
 	}
 	req := httptest.NewRequest(http.MethodPost, "/update/counter/count/1", nil)
+	req.RemoteAddr = "192.0.2.7:4321"
 	req.Header.Set("X-Real-IP", "192.0.2.7")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
